@@ -999,6 +999,16 @@ struct DYMessagesScreen: View {
                     await nativeChat.refreshLatest()
                 }
             }
+            composer.onVoiceSent = { [weak nativeChat] in
+                guard DYNativeChat.enabled, let nativeChat else { return }
+                nativeChat.bumpPolling()
+                Task {
+                    try? await Task.sleep(for: .milliseconds(800))
+                    await nativeChat.refreshLatest()
+                    try? await Task.sleep(for: .seconds(2))
+                    await nativeChat.refreshLatest()
+                }
+            }
         }
         .onChange(of: cache.accountScope) { _, scope in composer.setAccountScope(scope) }
         .onAppear {

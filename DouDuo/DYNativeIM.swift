@@ -379,6 +379,20 @@ enum DYIMError: LocalizedError {
     }
 }
 
+/// 实验语音发送结果（B 版：只发一次，失败不自动重试/不自动换类型）
+enum DYVoiceSendOutcome: Equatable {
+    /// 原生语音条发送成功（服务端确认回调，带 serverID）
+    case voiceSent(UInt64)
+    /// 确定没发出（本地自检/上传/准备失败）
+    case notSent(String)
+    /// 抖音明确拒绝（非风控）
+    case rejected(String)
+    /// 请求已发出但结果不明：绝不再发
+    case unconfirmed
+    /// 风控 KICK 或登录失效：立即停止
+    case riskStopped
+}
+
 struct DYIMStranger {
     let id: String
     let shortID: UInt64
@@ -608,6 +622,23 @@ final class DYNativeIM {
         guard !token.isEmpty else { throw DYIMError.rejected("身份令牌未下发") }
         identityCache = (token, did, Date())
         return (token, did)
+    }
+
+    /// 实验语音上传用：经网页签名 XHR 取 IM 上传配置（/aweme/v1/web/im/upload/config/v2）。
+    /// 只读配置，不发送任何消息；返回值只在内存里用于 STS。
+    func imUploadConfig() async throws -> [String: Any] {
+        let (http, data, _) = try await pageXHR(DYNative.host + "/aweme/v1/web/im/upload/config/v2",
+                                                method: "GET", body: nil,
+                                                accept: "application/json, text/javascript",
+                                                extra: Self.officialGuardHeaders)
+        guard http == 200, let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DYIMError.badResponse("上传配置 HTTP \(http)")
+        }
+        if let code = (root["status_code"] as? NSNumber)?.intValue, code != 0 {
+            let msg = (root["status_msg"] as? String) ?? ""
+            throw DYIMError.rejected("上传配置失败 \(code) \(msg)")
+        }
+        return root
     }
 
     /// 回包是一小段 JSON 且 decision 为 KICK（不是 protobuf）：服务端已把这份登录判为异常
@@ -928,6 +959,67 @@ final class DYNativeIM {
             DYLiveModel.log("DDNATIVEIM send blocked direct-send-off")
             throw DYIMError.rejected("原生发私信已关闭")
         }
+        return try await sendContentCore(content, msgType: msgType, text: text, to: conversationID,
+                                         baseline: baseline, clientID: preset)
+    }
+
+    /// 实验性发语音（B 版）。每次用户点击只发**一次**请求：只尝试 type 109（加密语音），
+    /// 失败绝不自动重试、绝不自动改发文件消息；风控 KICK / 未登录立即停止。
+    /// 总闸 `directSendAllowed` 保持 false 不动——只有本方法显式调用 `sendContentCore`。
+    /// 发送前先做本地参数完整性自检：缺字段直接不发，不发半成品试探接口。
+    func sendVoiceExperimental(audioData: Data, durationMS: Int, to conversationID: String) async -> DYVoiceSendOutcome {
+        let name = "语音_\(Int(Date().timeIntervalSince1970)).m4a"
+        guard !conversationID.isEmpty, !audioData.isEmpty, audioData.count <= 10 * 1024 * 1024, durationMS > 0 else {
+            DYLiveModel.log("DDVOICESEND precheck-fail")
+            return .notSent("录音或会话参数不完整")
+        }
+        DYLiveModel.log("DDVOICESEND upload-start bytes=\(audioData.count) durMS=\(durationMS)")
+        let uploaded: DYIMUploadedFile
+        do {
+            uploaded = try await DYIMUploader.uploadFile(data: audioData, fileName: name, userID: String(selfUID))
+        } catch {
+            DYLiveModel.log("DDVOICESEND upload-fail \(error.localizedDescription)")
+            return .notSent("语音上传失败：\(error.localizedDescription)")
+        }
+        guard !uploaded.uri.isEmpty, !uploaded.skey.isEmpty, !uploaded.md5.isEmpty,
+              uploaded.dataSize == audioData.count, !uploaded.name.isEmpty else {
+            DYLiveModel.log("DDVOICESEND precheck-fail upload-fields-missing")
+            return .notSent("上传结果缺少字段，未发送")
+        }
+        let content = uploaded.voiceContent(durationMS: durationMS)
+        guard JSONSerialization.isValidJSONObject(content),
+              let data = try? JSONSerialization.data(withJSONObject: content, options: [.sortedKeys, .withoutEscapingSlashes]) else {
+            DYLiveModel.log("DDVOICESEND precheck-fail content-encode")
+            return .notSent("语音内容构造失败，未发送")
+        }
+        DYLiveModel.log("DDVOICESEND send msgType=109")
+        do {
+            let r = try await sendContentCore(data, msgType: 109, text: "", to: conversationID,
+                                              baseline: .empty, clientID: nil)
+            DYLiveModel.log("DDVOICESEND result=ok server=\(r.serverID > 0)")
+            return .voiceSent(r.serverID)
+        } catch DYIMError.sessionKicked {
+            DYLiveModel.log("DDVOICESEND kick-stop reason=kicked")
+            return .riskStopped
+        } catch DYIMError.noLogin {
+            DYLiveModel.log("DDVOICESEND kick-stop reason=noLogin")
+            return .riskStopped
+        } catch DYIMError.rejected(let why) {
+            if why == "会话信息刷新失败" || why == "身份令牌获取失败" {
+                DYLiveModel.log("DDVOICESEND result=not-sent prep \(why)")
+                return .notSent("发送前准备失败：\(why)")
+            }
+            DYLiveModel.log("DDVOICESEND result=rejected \(why)")
+            return .rejected(why)
+        } catch {
+            DYLiveModel.log("DDVOICESEND result=unconfirmed")
+            return .unconfirmed
+        }
+    }
+
+    /// 发送核心：不做总闸判断（只有 sendContent 和实验语音调用它）。
+    private func sendContentCore(_ content: Data, msgType: UInt64, text: String, to conversationID: String,
+                                 baseline: DYIMMessageBaseline, clientID preset: String? = nil) async throws -> DYIMSendResult {
         guard var c = try await conversation(conversationID) else { throw DYIMError.badResponse("找不到会话") }
         let t0 = Date()
         // 每次发送前都刷新会话拿最新发送票据（缓存票据会过期，过期时服务端回 status=1）；

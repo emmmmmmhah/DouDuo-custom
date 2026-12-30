@@ -11,6 +11,8 @@ struct DYChatComposer: View {
     @State private var photoDraft: DYCommentImageDraft?
     @State private var photoLoading = false
     @State private var photoError: String?
+    @StateObject private var voiceRecorder = DYVoiceRecorder()
+    @State private var voiceOpen = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -27,6 +29,11 @@ struct DYChatComposer: View {
             if emojiOpen {
                 DYChatEmojiPanel(onInsert: model.insert, onDelete: model.deleteBackward)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            if voiceOpen {
+                DYVoiceRecordBar(recorder: voiceRecorder, sending: model.voiceSending,
+                                 onSend: { sendVoiceRecording() },
+                                 onClose: { voiceOpen = false })
             }
             HStack(spacing: 0) {
                 if focused {
@@ -57,6 +64,7 @@ struct DYChatComposer: View {
                         }
                     }
                     .padding(.leading, focused ? 2 : 20).padding(.trailing, 6)
+                voiceButton
                 photoButton
                 emojiButton
                 action(.send, label: "发送", image: "MessageSend", size: 32)
@@ -72,7 +80,13 @@ struct DYChatComposer: View {
         }
         .animation(.easeOut(duration: 0.15), value: focused)
         .animation(.easeOut(duration: 0.2), value: emojiOpen)
-        .onChange(of: active) { _, active in if !active { focused = false; emojiOpen = false } }
+        .onChange(of: active) { _, active in
+            if !active {
+                focused = false; emojiOpen = false
+                voiceOpen = false
+                voiceRecorder.cancelRecording()
+            }
+        }
         .onChange(of: focused) { _, focused in
             model.isEditing = focused
             if focused { emojiOpen = false }
@@ -101,7 +115,56 @@ struct DYChatComposer: View {
         .alert("图片不能发送", isPresented: Binding(get: { photoError != nil }, set: { if !$0 { photoError = nil } })) {
             Button("好", role: .cancel) {}
         } message: { Text(photoError ?? "") }
-        .onDisappear { model.isEditing = false }
+        .onDisappear { model.isEditing = false; voiceRecorder.cancelRecording() }
+    }
+
+    private var voiceButton: some View {
+        Button {
+            focused = false
+            emojiOpen = false
+            voiceRecorder.error = nil
+            if voiceOpen { voiceRecorder.cancelRecording() }
+            voiceOpen.toggle()
+        } label: {
+            Image(systemName: voiceOpen ? "keyboard" : "mic.fill")
+                .font(.system(size: 19, weight: .regular))
+                .overlay(alignment: .topTrailing) {
+                    if !voiceOpen {
+                        Text("实验")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .offset(x: 10, y: -6)
+                    }
+                }
+                .frame(width: 40, height: 44).contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(voiceOpen ? "收起语音录制" : "语音（实验，可能触发抖音风控）")
+        .accessibilityIdentifier("douyin.messages.composer.voice")
+        .disabled(model.working || !active || model.voiceSending)
+    }
+
+    private func sendVoiceRecording() {
+        guard !model.voiceSending else { return }
+        guard let result = voiceRecorder.stop() else { return }
+        Task {
+            let outcome = await model.sendVoiceExperimental(data: result.data, durationMS: result.durationMS)
+            switch outcome {
+            case .voiceSent:
+                DYActionHUD.show("语音条已发送", icon: "paperplane.fill", duration: 2.5)
+                voiceOpen = false
+            case .notSent(let why):
+                DYActionHUD.show("未发送：\(why)", icon: "exclamationmark.circle.fill", duration: 3)
+            case .rejected(let why):
+                DYActionHUD.show("抖音拒绝了这次语音发送：\(why)", icon: "exclamationmark.circle.fill", duration: 3)
+            case .unconfirmed:
+                DYActionHUD.show("语音发送结果未确认，请检查聊天记录", icon: "exclamationmark.circle.fill", duration: 3)
+            case .riskStopped:
+                DYActionHUD.show("抖音风控拦截了这次语音直发，登录可能受影响，请检查登录状态；建议近期只发文字",
+                                 icon: "exclamationmark.triangle.fill", duration: 5)
+                voiceOpen = false
+            }
+        }
     }
 
     private var photoButton: some View {

@@ -11,6 +11,10 @@ final class DYChatComposerModel: ObservableObject {
     /// 网页输入框发送成功（输入框已清空）后回调：原生聊天先放一条「发送中」占位并加快轮询
     var onSent: ((String) -> Void)?
     var onImageSent: (() -> Void)?
+    /// 实验语音发送成功后的刷新回调（同 onImageSent）
+    var onVoiceSent: (() -> Void)?
+    @Published private(set) var voiceSending = false
+    var canSendVoice: Bool { ready && !deliveryUncertain && conversationID.hasPrefix("conversation:") }
     /// 原生发文字：点发送立刻回调（界面先画「发送中」气泡），有结果再回调一次
     var onNativeStart: ((String, String) -> Void)?
     var onNativeResult: ((String, String, DYChatSendOutcome) -> Void)?
@@ -155,6 +159,35 @@ final class DYChatComposerModel: ObservableObject {
             error = "图片没发出去，请重试。"
             return false
         }
+    }
+
+    /// 实验性发语音：每次点击只调一次 `sendVoiceExperimental`（内部只发一次请求，失败不自动重试）。
+    func sendVoiceExperimental(data: Data, durationMS: Int) async -> DYVoiceSendOutcome {
+        guard !voiceSending, !working, canSendVoice else { return .notSent("输入框或会话未就绪") }
+        let id = conversationID
+        let convID = String(id.dropFirst("conversation:".count))
+        guard !convID.isEmpty, !data.isEmpty, durationMS > 0 else { return .notSent("录音参数不完整") }
+        voiceSending = true
+        error = nil
+        defer { voiceSending = false }
+        let outcome = await DYNativeIM.shared.sendVoiceExperimental(audioData: data, durationMS: durationMS, to: convID)
+        DYLiveModel.log("DDVOICESEND ui outcome=\(outcome)")
+        guard conversationID == id else { return outcome }
+        switch outcome {
+        case .voiceSent:
+            onVoiceSent?()
+        case .riskStopped:
+            deliveryUncertain = true
+            error = "抖音风控拦截了这次语音直发，登录可能受影响，请检查登录状态；建议近期只发文字。"
+        case .rejected(let why):
+            error = "抖音没有接受这条语音：\(why)"
+        case .notSent(let why):
+            error = "语音没发出去：\(why)"
+        case .unconfirmed:
+            deliveryUncertain = true
+            error = "语音发送结果未确认，请先查看聊天记录。"
+        }
+        return outcome
     }
 
     func insert(_ token: String) {
