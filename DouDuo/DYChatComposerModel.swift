@@ -177,7 +177,7 @@ final class DYChatComposerModel: ObservableObject {
         case .voiceSent:
             onVoiceSent?()
         case .riskStopped:
-            deliveryUncertain = true
+            // 不锁死文字通道：文字走官方输入框仍然安全可用，只提示用户检查登录。
             error = "抖音风控拦截了这次语音直发，登录可能受影响，请检查登录状态；建议近期只发文字。"
         case .rejected(let why):
             error = "抖音没有接受这条语音：\(why)"

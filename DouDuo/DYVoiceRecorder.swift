@@ -178,6 +178,15 @@ struct DYVoiceRecordBar: View {
                     Button(sending ? "发送中…" : "停止并发送") { onSend() }
                         .buttonStyle(.borderedProminent)
                         .disabled(sending)
+                } else if recorder.limitReached {
+                    Text("已录满 60 秒").font(.caption)
+                    Spacer()
+                    Button("重录") { recorder.cancelRecording() }
+                        .buttonStyle(.bordered)
+                        .disabled(sending)
+                    Button(sending ? "发送中…" : "发送录音") { onSend() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(sending)
                 } else {
                     Button("开始录音") { Task { _ = await recorder.start() } }
                         .buttonStyle(.borderedProminent)
@@ -194,8 +203,6 @@ struct DYVoiceRecordBar: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .glassEffect(.regular, in: .rect(cornerRadius: 20))
-        .onChange(of: recorder.limitReached) { _, reached in
-            if reached, !sending { onSend() }
-        }
+
     }
 }
