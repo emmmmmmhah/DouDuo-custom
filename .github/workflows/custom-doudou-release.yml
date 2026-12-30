@@ -106,53 +106,45 @@ jobs:
           ls -la "$APP" | head -20
           python3 scripts/package_unsigned.py "$APP" build/ipa
           IPA_SRC=$(ls build/ipa/*.ipa | head -1)
-          TAG="${{ inputs.release_tag }}"
-          VARIANT="${{ inputs.variant }}"
           mkdir -p dist
-          cp "$IPA_SRC" "dist/DouDuo-${VARIANT}-${TAG}.ipa"
-          SIZE=$(stat -f%z "dist/DouDuo-${VARIANT}-${TAG}.ipa")
+          IPA_NAME="DouDuo-${{ inputs.variant }}-${{ inputs.release_tag }}.ipa"
+          cp "$IPA_SRC" "dist/$IPA_NAME"
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
           BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
           NAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Info.plist")
-          echo "IPA_NAME=DouDuo-${VARIANT}-${TAG}.ipa" >> "$GITHUB_ENV"
-          echo "IPA_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "IPA_BID=$BID" >> "$GITHUB_ENV"
-          echo "IPA_NAME_CN=$NAME" >> "$GITHUB_ENV"
+          export IPA_NAME IPA_VERSION="$VERSION" IPA_BID="$BID" IPA_NAME_CN="$NAME" RELEASE_TAG="${{ inputs.release_tag }}"
           python3 - <<'PY'
-          import json, os
-          ipa = os.environ["IPA_NAME"]
-          tag = "${{ inputs.release_tag }}"
-          repo = "emmmmmmhah/DouDuo-custom"
-          dl = f"https://gh-proxy.com/https://github.com/{repo}/releases/download/{tag}/{ipa}"
-          ver = os.environ["IPA_VERSION"]
-          bid = os.environ["IPA_BID"]
-          name = os.environ["IPA_NAME_CN"]
-          d = {
-            "name": f"{name}（定制版源）",
-            "iconURL": f"https://dl.oneduo.app/douduo/app-icon.png",
-            "apps": [{
-              "name": name,
-              "bundleIdentifier": bid,
-              "developerName": "Custom",
-              "subtitle": "定制版",
-              "category": "social",
-              "versions": [{
-                "version": ver,
-                "buildVersion": ver,
-                "date": "2026-12-30",
-                "downloadURL": dl,
-                "size": None
-              }]
-            }]
-          }
-          # size must be int; read from env via pass
-          import pathlib
-          sz = int(pathlib.Path("dist/" + ipa).stat().st_size)
-          d["apps"][0]["versions"][0]["size"] = sz
-          open("dist/source.json", "w").write(json.dumps(d, ensure_ascii=False, indent=2))
-          print(json.dumps(d, ensure_ascii=False)[:400])
-          PY
+import json, os, pathlib
+ipa = os.environ["IPA_NAME"]
+ver = os.environ["IPA_VERSION"]
+bid = os.environ["IPA_BID"]
+name = os.environ["IPA_NAME_CN"]
+tag = os.environ["RELEASE_TAG"]
+sz = (pathlib.Path("dist") / ipa).stat().st_size
+dl = f"https://gh-proxy.com/https://github.com/emmmmmmhah/DouDuo-custom/releases/download/{tag}/{ipa}"
+d = {
+  "name": f"{name}（定制版源）",
+  "iconURL": "https://dl.oneduo.app/douduo/app-icon.png",
+  "apps": [{
+    "name": name,
+    "bundleIdentifier": bid,
+    "developerName": "Custom",
+    "subtitle": "定制版",
+    "category": "social",
+    "versions": [{
+      "version": ver,
+      "buildVersion": ver,
+      "date": "2026-12-30",
+      "downloadURL": dl,
+      "size": sz
+    }]
+  }]
+}
+open("dist/source.json", "w").write(json.dumps(d, ensure_ascii=False, indent=2))
+print(json.dumps(d, ensure_ascii=False)[:400])
+PY
           ls -lh dist/
+          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
 
       - name: Publish GitHub Release
         env:
@@ -162,6 +154,6 @@ jobs:
           TAG="${{ inputs.release_tag }}"
           gh release create "$TAG" \
             --target "$GITHUB_SHA" \
-            --title "DouDuo 定制 ${{ inputs.variant }} ($TAG)" \
-            --notes "变体 ${{ inputs.variant }}，桌面名 ${{ inputs.app_name }}，Bundle ID ${{ inputs.bundle_id }}，未签名 IPA 需用 iLoader X 签名安装。" \
+            --title "DouDuo 定制 ${ inputs.variant } ($TAG)" \
+            --notes "定制版，桌面名 ${ inputs.app_name }，Bundle ID ${ inputs.bundle_id }，未签名 IPA 需用 iLoader X 签名安装。" \
             "dist/${IPA_NAME}" "dist/source.json"
