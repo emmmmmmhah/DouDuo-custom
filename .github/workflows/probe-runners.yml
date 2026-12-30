@@ -1,0 +1,14 @@
+name: Probe runners
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      matrix:
+        os: [macos-15, xcode-27, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - run: echo "runner ok on ${{ matrix.os }}"; ls -d /Applications/Xcode*.app | head -5 || true
