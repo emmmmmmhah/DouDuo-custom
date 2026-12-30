@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """原生发私信必须关：imapi 发送会被风控 KICK 并作废登录。
-转发：好友列表原生，发送交给后台网页分享框；发文字走网页输入框。"""
+转发：好友列表原生，发送走官方 /chat 网页 IM adapter 或文字通道；发文字走网页输入框。"""
 from pathlib import Path
 root = Path(__file__).resolve().parent.parent / "DouDuo"
 sw = (root / "DYNativeSwitchScreen.swift").read_text()
@@ -12,11 +12,12 @@ checks = [
     ("发送总闸关", "static let directSendAllowed = false" in im),
     ("sendContent 先过总闸", "guard Self.directSendAllowed else {" in im),
     ("转发直发要过总闸", "if Self.nativeCard, DYNativeIM.directSendAllowed, !layoutFixture, let item, let conv = nativeConversationIDs[contact.id] {" in msg),
-    ("网页兜底走官方 confirmSharee", "await window.__ddNativeForward.send(expected, recipient, note)" in msg),
-    ("网页列表里找不到人时提示", "网页分享列表里没有这位朋友" in msg),
+    ("分享视频不再调 confirmSharee", "confirmSharee(" not in msg and "window.__ddNativeForward.send(" not in msg),
+    ("分享改走官方 /chat IM adapter", "DYForwardOfficialSender.send(contact: contact, item: item, itemURL: itemURL, note: note" in msg),
+    ("分享结果提示区分文字兜底与附言失败", '"已用安全文字链接发送（防风控）"' in msg and '"视频已分享，但捎句话未发送成功，请到消息中核对，勿重复分享"' in msg),
     ("点发送立刻关面板后台发", "if model.sendInBackground(to: selected, item: item, note: shareNote) {" in msg),
     ("关面板不取消后台发", "guard sending, !dispatched, !sendingInBackground else { return }" in msg),
-    ("没预热时现建网页", 'DYLiveModel.log("DDFORWARD send web-create")' in msg),
+    ("分享入口走官方 sender", "DYForwardOfficialSender.send(contact: contact, item: item, itemURL: itemURL, note: note" in msg),
     ("发完弹轻提示", 'DYActionHUD.show("已发送给 \\(name)", icon: "paperplane.fill", duration: 2.5)' in msg),
 ]
 feed = (root / "DouyinFeedView.swift").read_text()

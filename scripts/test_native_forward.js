@@ -1,170 +1,194 @@
 #!/usr/bin/env node
-// Only synthetic React fixtures; no HTTP, recipients, cookies or real messages.
+// Synthetic fixtures only: no HTTP, recipients, cookies or real messages.
+// Verifies the forward bridge no longer calls confirmSharee, the official video-card builder
+// fails closed unless content.itemId matches, and card/text sends dispatch at most once.
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const src = fs.readFileSync(path.join(__dirname, '../DouDuo/DouyinMessages.swift'), 'utf8');
+const senderSrc = fs.readFileSync(path.join(__dirname, '../DouDuo/DYForwardOfficialSender.swift'), 'utf8');
 const bridge = src.match(/static let nativeBridgeJS = officialRuntimeJS \+ #"""\n([\s\S]*?)\n\s*"""#/)[1];
+const runtime = src.match(/static let officialRuntimeJS = #"""\n([\s\S]*?)\n\s*"""#/)[1];
+const cardJS = senderSrc.match(/static let cardSendJS = #"""\n([\s\S]*?)\n\s*"""#/)[1];
+const textJS = senderSrc.match(/static let textSendJS = #"""\n([\s\S]*?)\n\s*"""#/)[1];
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+
 const work = '7705789488781932361';
-const alice = {uid:'1234567890123456789', nickname:'测试朋友', remark_name:'测试备注', avatar_thumb:{url_list:['https://example.invalid/avatar']},type:1};
-const group = {uid:'2234567890123456789', nickname:'测试群',type:2};
-function fixture(options={}) {
-  const sends = [], timers = [], notes = [];
-  const list = options.list || [alice,group];
-  const confirm = (...args) => {
-    sends.push(args);
-    if(options.throw) throw Error('synthetic');
-    if(options.promiseOnly) return Promise.resolve({success:true});
-    if(!options.timeout) args[3](options.response || {success: options.success !== false});
+const alice = { uid: '1234567890123456789', nickname: '测试朋友', remark_name: '测试备注', avatar_thumb: { url_list: ['https://example.invalid/avatar'] }, type: 1 };
+const group = { uid: '2234567890123456789', nickname: '测试群', type: 2 };
+
+function fixture(options = {}) {
+  const list = options.list || [alice, group];
+  const store = { awemeInfo: { awemeId: options.storeWork || work } };
+  const leaf = { memoizedProps: { closeBoard: () => {}, handleShareSuccess: () => {}, handleShareError: () => {} } };
+  if (options.noListOwner) delete leaf.memoizedProps.closeBoard;
+  const provider = { memoizedProps: { value: { mixedList: list } }, child: leaf };
+  const row = { memoizedProps: { shareStore: store }, child: provider };
+  const root = { memoizedProps: {}, child: row };
+  const panel = { textContent: options.login ? '登录后分享给好友' : '', __reactFiber$fixture: root };
+  const c = {
+    window: {},
+    location: { hostname: options.hostname || 'www.douyin.com', pathname: '/video/' + work },
+    document: { querySelector: () => options.missing ? null : panel },
+    setTimeout: fn => { timers.push(fn); return timers.length; },
+    clearTimeout: () => {},
   };
-  // Matches official 5818.51a09ac4.js: list props own closeBoard/success/error;
-  // deeper contact rows install a wrapper that discards the caller's fourth argument.
-  const leaf = {memoizedProps:{confirmSharee:confirm,closeBoard:()=>{},handleShareSuccess:()=>{},handleShareError:()=>{}}};
-  if(options.noListOwner) delete leaf.memoizedProps.closeBoard;
-  if(options.rowWrapper) leaf.child = {memoizedProps:{user:alice,confirmSharee:(user,kind)=>confirm(user,kind,list,()=>{})}};
-  const provider = {memoizedProps:{value:{mixedList:list}}, child:leaf};
-  const row = {memoizedProps:{shareStore:{awemeInfo:{awemeId: options.storeWork || work}}},child:provider};
-  const root = {memoizedProps:{},child:row};
-  const panel = {textContent:options.login ? '登录后分享给好友' : '', __reactFiber$fixture: root};
-  // A different video's root sibling must never be inspected.
-  root.sibling = {memoizedProps:{shareStore:{awemeInfo:{awemeId:'other-work'}}}};
-  const c = {window:{},location:{hostname: options.hostname || 'www.douyin.com',pathname:'/video/'+work},
-    document:{querySelector:()=>options.missing ? null : panel},
-    setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout:()=>{}};
-  if(options.noteAdapter) c.window.__ddOfficialIM=()=>({
-    buildText:({text})=>({type:7,content:JSON.stringify({text})}),
-    adapter:{sendMessage:request=>{
-      notes.push(request);
-      if(options.noteThrow) throw Error('synthetic note');
-      // The official new-SDK adapter invokes this without checking the function.
-      request.options.beforeSend([[{clientId:'offline-only'}]]);
-      if(!options.noteTimeout) request.options.afterSend([[{res:{success:options.noteSuccess !== false}}]]);
-      return Promise.resolve();
-    }}
-  });
-  vm.runInNewContext(bridge,c);
-  return {api:c.window.__ddNativeForward,sends,notes,timers,panel,root};
+  const timers = [];
+  vm.runInNewContext(bridge, c);
+  return { api: c.window.__ddNativeForward, panel, root };
 }
-(async()=>{
+
+(async () => {
   let total = 0;
-  async function check(label,fn) {await fn();++total;console.log('PASS',label);}
-  await check('read genuine-shaped source data without sending',()=>{
-    const f=fixture(), r=f.api.read(work);
-    assert.equal(r.state,'ready');assert.equal(r.items.length,2);
-    assert.equal(r.items[0].name,'测试备注');assert.equal(r.items[0].id,'1|'+alice.uid);
-    assert.equal(r.items[1].kind,2);assert.equal(f.sends.length,0);
+  async function check(label, fn) { await fn(); ++total; console.log('PASS', label); }
+
+  await check('forward bridge has no confirmSharee send path', () => {
+    assert.ok(!/confirmSharee\s*\(/.test(bridge), 'bridge still calls confirmSharee');
+    assert.ok(!/confirmSharee\s*:/.test(bridge), 'bridge still reads confirmSharee');
+    const f = fixture();
+    assert.equal(typeof f.api.read, 'function');
+    assert.equal(typeof f.api.ack, 'function');
+    assert.equal(f.api.send, undefined, 'old send must be gone');
   });
-  await check('explicit individual dispatch uses official function and callback',async()=>{
-    const f=fixture(), r=await f.api.send(work,'1|'+alice.uid);
-    assert.equal(r.state,'sent');assert.equal(f.sends.length,1);
-    assert.equal(f.sends[0][0],alice);assert.equal(f.sends[0][1],'user');
+
+  await check('read still lists contacts from React fiber without sending', () => {
+    const f = fixture(), r = f.api.read(work);
+    assert.equal(r.state, 'ready');
+    assert.equal(r.items.length, 2);
+    assert.equal(r.items[0].name, '测试备注');
+    assert.equal(r.items[0].id, '1|' + alice.uid);
+    assert.equal(r.items[1].kind, 2);
   });
-  await check('group dispatch preserves canonical group identity',async()=>{
-    const f=fixture();assert.equal((await f.api.send(work,'2|'+group.uid)).state,'sent');
-    assert.equal(f.sends[0][0],group);assert.equal(f.sends[0][1],'group');
+
+  await check('inspect only needs store and list (callback owner not required)', () => {
+    const f = fixture({ noListOwner: true });
+    assert.equal(f.api.read(work).state, 'ready');
   });
-  await check('business rejection is not success',async()=>{
-    const f=fixture({success:false});assert.equal((await f.api.send(work,'1|'+alice.uid)).state,'rejected');
+
+  await check('reject wrong host, work identity and loading states', () => {
+    assert.equal(fixture({ hostname: 'example.invalid' }).api.read(work).state, 'wrong-work');
+    assert.equal(fixture({ storeWork: 'wrong' }).api.read(work).state, 'wrong-work');
+    assert.equal(fixture({ missing: true }).api.read(work).state, 'not-ready');
+    assert.equal(fixture({ login: true }).api.read(work).state, 'login');
+    assert.equal(fixture({ list: [] }).api.read(work).state, 'empty');
   });
-  await check('timeout has no automatic retry or false success',async()=>{
-    const f=fixture({timeout:true}), promise=f.api.send(work,'1|'+alice.uid);
-    f.timers.forEach(fn=>fn());assert.equal((await promise).state,'unconfirmed');assert.equal(f.sends.length,1);
+
+  await check('contact scan sends only changes after native ACK', () => {
+    const f = fixture(), first = f.api.read(work, true);
+    assert.equal(first.items.length, 2);
+    assert.equal(f.api.ack(first.revision), true);
+    assert.equal(f.api.read(work, true).items.length, 0);
+    const saved = alice.nickname; const savedRemark = alice.remark_name; alice.nickname = '合成改名'; alice.remark_name = '合成新备注';
+    const changed = f.api.read(work, true);
+    assert.equal(changed.items.length, 1);
+    assert.equal(changed.items[0].id, '1|' + alice.uid);
+    alice.nickname = saved; alice.remark_name = savedRemark;
   });
-  await check('throw after dispatch is unconfirmed, never retried',async()=>{
-    const f=fixture({throw:true});assert.equal((await f.api.send(work,'1|'+alice.uid)).state,'unconfirmed');assert.equal(f.sends.length,1);
+
+  await check('official video card builder fails closed without matching itemId', () => {
+    const builders = {
+      '1': () => ({ type: 8, content: JSON.stringify({ aweType: 800, itemId: 'other' }) }),
+    };
+    const c = { window: {} };
+    c.window.webpackChunkdouyin_web = { push: ([, , fn]) => fn(() => { throw Error('no modules'); }) };
+    vm.runInNewContext(runtime, c);
+    assert.equal(typeof c.window.__ddOfficialVideoCard, 'function');
+    assert.equal(c.window.__ddOfficialVideoCard({ itemId: work }), null);
   });
-  await check('reject wrong host, work identity and unknown recipient',async()=>{
-    for(const options of [{hostname:'example.invalid'},{storeWork:'wrong'}]) {
-      const f=fixture(options);assert.equal((await f.api.send(work,'1|'+alice.uid)).state,'wrong-work');assert.equal(f.sends.length,0);
-    }
-    const f=fixture();assert.equal((await f.api.send(work,'1|absent')).state,'missing-recipient');assert.equal(f.sends.length,0);
+
+  await check('card send: success via afterSend callback, single dispatch', async () => {
+    const calls = [];
+    let captured;
+    const f = new AsyncFunction('cardJSON', 'kindArg', 'targetIDArg', 'noteArg', 'convIDArg', cardJS);
+    const ctx = c => { globalThis.window = c; };
+    ctx({
+      __ddOfficialIM: () => ({
+        buildText: ({ text }) => ({ type: 7, content: JSON.stringify({ text }) }),
+        adapter: { sendMessage: req => { captured = req; calls.push(req); req.options.afterSend([[{ res: { success: true } }]]); return Promise.resolve(); } },
+      }),
+      __ddOfficialVideoCard: () => ({ type: 8, content: JSON.stringify({ aweType: 800, itemId: work }) }),
+    });
+    const out = JSON.parse(await f(JSON.stringify({ itemId: work }), 1, alice.uid, '', ''));
+    assert.equal(out.state, 'sent');
+    assert.equal(calls.length, 1);
+    assert.equal(captured.uid, alice.uid);
+    assert.equal(captured.conversationType, 1);
+    assert.equal(typeof captured.options.beforeSend, 'function');
   });
-  await check('loading, logged-out and empty source do not invent contacts',async()=>{
-    for(const [options,state] of [[{missing:true},'not-ready'],[{login:true},'login'],[{list:[]},'empty']]) {
-      const f=fixture(options), r=f.api.read(work);assert.equal(r.state,state);assert.equal(r.items.length,0);
-      await f.api.send(work,'1|'+alice.uid);assert.equal(f.sends.length,0);
-    }
+
+  await check('card send: missing builder makes no request', async () => {
+    const calls = [];
+    globalThis.window = {
+      __ddOfficialIM: () => ({ buildText: null, adapter: { sendMessage: req => { calls.push(req); return Promise.resolve(); } } }),
+      __ddOfficialVideoCard: () => null,
+    };
+    const f = new AsyncFunction('cardJSON', 'kindArg', 'targetIDArg', 'noteArg', 'convIDArg', cardJS);
+    const out = JSON.parse(await f('{}', 1, alice.uid, '', ''));
+    assert.equal(out.state, 'no-builder');
+    assert.equal(calls.length, 0);
   });
-  await check('unsafe numeric IDs, unnamed items and duplicates are omitted',()=>{
-    const f=fixture({list:[alice,alice,{uid:9007199254740992,nickname:'unsafe'},{uid:'noname'},group]});
-    assert.equal(f.api.read(work).items.length,2);
+
+  await check('card send: business rejection is not success and not retried', async () => {
+    const calls = [];
+    globalThis.window = {
+      __ddOfficialIM: () => ({ buildText: null, adapter: { sendMessage: req => { calls.push(req); req.options.afterSend([[{ res: { success: false } }]]); return Promise.resolve(); } } }),
+      __ddOfficialVideoCard: () => ({ type: 8, content: JSON.stringify({ aweType: 800, itemId: work }) }),
+    };
+    const f = new AsyncFunction('cardJSON', 'kindArg', 'targetIDArg', 'noteArg', 'convIDArg', cardJS);
+    const out = JSON.parse(await f('{}', 1, alice.uid, '', ''));
+    assert.equal(out.state, 'rejected');
+    assert.equal(calls.length, 1);
   });
-  await check('current React fiber wins over stale mount-time props',()=>{
-    const f=fixture(), stale={memoizedProps:{}, child:null};
-    const oldTop={stateNode:{current:{}}};stale.return=oldTop;stale.alternate=f.root;
-    f.panel.__reactFiber$fixture=stale;
-    assert.equal(f.api.read(work).items.length,2);assert.equal(f.sends.length,0);
+
+  await check('card send: promise resolution without callback is unconfirmed, single dispatch', async () => {
+    const calls = [], timers = [];
+    globalThis.setTimeout = fn => { timers.push(fn); return timers.length; };
+    globalThis.clearTimeout = () => {};
+    globalThis.window = {
+      __ddOfficialIM: () => ({ buildText: null, adapter: { sendMessage: req => { calls.push(req); return Promise.resolve(); } } }),
+      __ddOfficialVideoCard: () => ({ type: 8, content: JSON.stringify({ aweType: 800, itemId: work }) }),
+    };
+    const f = new AsyncFunction('cardJSON', 'kindArg', 'targetIDArg', 'noteArg', 'convIDArg', cardJS);
+    const pending = f('{}', 1, alice.uid, '', '');
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    timers.forEach(fn => fn());
+    const out = JSON.parse(await pending);
+    assert.equal(out.state, 'unconfirmed');
+    assert.equal(calls.length, 1);
   });
-  await check('Promise resolution without business callback never claims success',async()=>{
-    const f=fixture({promiseOnly:true}), pending=f.api.send(work,'1|'+alice.uid);
-    await Promise.resolve();await Promise.resolve();f.timers.forEach(fn=>fn());
-    assert.equal((await pending).state,'unconfirmed');assert.equal(f.sends.length,1);
+
+  await check('note: only after confirmed card, one request per message, never repeats card', async () => {
+    const calls = [], timers = [];
+    globalThis.setTimeout = fn => { timers.push(fn); return timers.length; }; globalThis.clearTimeout = () => {};
+    globalThis.window = {
+      __ddOfficialIM: () => ({
+        buildText: ({ text }) => ({ type: 7, content: JSON.stringify({ text }) }),
+        adapter: { sendMessage: req => { calls.push(req); req.options.afterSend([[{ res: { success: req.messageInfo.type === 7 ? false : true } }]]); return Promise.resolve(); } },
+      }),
+      __ddOfficialVideoCard: () => ({ type: 8, content: JSON.stringify({ aweType: 800, itemId: work }) }),
+    };
+    const f = new AsyncFunction('cardJSON', 'kindArg', 'targetIDArg', 'noteArg', 'convIDArg', cardJS);
+    const out = JSON.parse(await f('{}', 1, alice.uid, '一起看', ''));
+    assert.equal(out.state, 'note-rejected');
+    assert.equal(calls.length, 2);
+    assert.equal(JSON.parse(calls[1].messageInfo.content).text, '一起看');
   });
-  await check('missing success field is unconfirmed, not a false failure or success',async()=>{
-    const f=fixture({response:{statusCode:0}}), result=await f.api.send(work,'1|'+alice.uid);
-    assert.equal(result.state,'unconfirmed');assert.equal(result.source,'callback');
+
+  await check('text fallback requires verified text builder', async () => {
+    const calls = [], timers = [];
+    globalThis.setTimeout = fn => { timers.push(fn); return timers.length; }; globalThis.clearTimeout = () => {};
+    globalThis.window = {
+      __ddOfficialIM: () => ({ buildText: ({ text }) => ({ type: 7, content: JSON.stringify({ text }) }), adapter: { sendMessage: req => { calls.push(req); req.options.afterSend([[{ res: { success: true } }]]); return Promise.resolve(); } } }),
+    };
+    const f = new AsyncFunction('textArg', 'kindArg', 'targetIDArg', 'convIDArg', textJS);
+    const out = JSON.parse(await f('https://www.douyin.com/video/' + work, 2, group.uid, group.uid));
+    assert.equal(out.state, 'sent');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].conversationId, group.uid);
+    assert.equal(calls[0].conversationType, 2);
   });
-  await check('unrecognised callback owner fails closed without sending through row wrapper',async()=>{
-    const f=fixture({noListOwner:true,rowWrapper:true});
-    assert.equal((await f.api.send(work,'1|'+alice.uid)).state,'not-ready');assert.equal(f.sends.length,0);
-  });
-  await check('official row wrapper cannot overwrite the list callback owner',async()=>{
-    const f=fixture({rowWrapper:true}), pending=f.api.send(work,'1|'+alice.uid);
-    await Promise.resolve();f.timers.forEach(fn=>fn());
-    const result=await pending;assert.equal(result.state,'sent');assert.equal(result.source,'callback');
-    assert.equal(f.sends.length,1);
-  });
-  await check('contact scan sends only changes after native ACK',()=>{
-    const f=fixture(), first=f.api.read(work,true);assert.equal(first.items.length,2);
-    assert.equal(f.api.ack(first.revision),true);
-    assert.equal(f.api.read(work,true).items.length,0);
-    const saved=alice.nickname;alice.nickname='合成改名';const mark=alice.remark_name;alice.remark_name='合成新备注';
-    const changed=f.api.read(work,true);assert.equal(changed.items.length,1);assert.equal(changed.items[0].id,'1|'+alice.uid);
-    alice.nickname=saved;alice.remark_name=mark;
-  });
-  await check('contact ACK is transactional and removals are explicit',()=>{
-    const list=[alice,group],f=fixture({list});const first=f.api.read(work,true), second=f.api.read(work,true);
-    assert.equal(second.items.length,2);assert.equal(f.api.ack(first.revision),false);f.api.ack(second.revision);
-    list.pop();const removed=f.api.read(work,true);assert.equal(removed.items.length,0);assert.equal(removed.removed[0],'2|'+group.uid);
-  });
-  await check('note uses official text builder and the exact individual recipient',async()=>{
-    const f=fixture({noteAdapter:true}), text='一起看看 🙂\n第二行';
-    assert.equal((await f.api.send(work,'1|'+alice.uid,text)).state,'sent');
-    assert.equal(f.sends.length,1);assert.equal(f.notes.length,1);
-    assert.equal(f.notes[0].uid,alice.uid);assert.equal(f.notes[0].conversationType,1);
-    assert.equal(JSON.parse(f.notes[0].messageInfo.content).text,text);
-  });
-  await check('new SDK before-send lifecycle does not abort the note',async()=>{
-    const f=fixture({noteAdapter:true});
-    const r=await f.api.send(work,'1|'+alice.uid,'note');
-    assert.equal(r.state,'sent');assert.equal(typeof f.notes[0].options.beforeSend,'function');
-  });
-  await check('group note preserves group ID and kind',async()=>{
-    const f=fixture({noteAdapter:true});assert.equal((await f.api.send(work,'2|'+group.uid,'note')).state,'sent');
-    assert.equal(f.notes[0].conversationId,group.uid);assert.equal(f.notes[0].conversationType,2);assert.equal(f.notes[0].uid,undefined);
-  });
-  await check('unsupported note fails before any video is dispatched',async()=>{
-    const f=fixture();assert.equal((await f.api.send(work,'1|'+alice.uid,'note')).state,'note-unavailable');
-    assert.equal(f.sends.length,0);assert.equal(f.notes.length,0);
-  });
-  await check('rejected video never dispatches the note',async()=>{
-    const f=fixture({noteAdapter:true,success:false});assert.equal((await f.api.send(work,'1|'+alice.uid,'note')).state,'rejected');
-    assert.equal(f.notes.length,0);
-  });
-  await check('partial note failure is never full success and never repeats the video',async()=>{
-    const f=fixture({noteAdapter:true,noteSuccess:false});assert.equal((await f.api.send(work,'1|'+alice.uid,'note')).state,'note-rejected');
-    assert.equal(f.sends.length,1);assert.equal(f.notes.length,1);
-  });
-  await check('note timeout is unconfirmed, not a Promise-based false success',async()=>{
-    const f=fixture({noteAdapter:true,noteTimeout:true}),pending=f.api.send(work,'1|'+alice.uid,'note');
-    for(let i=0;i<6;i++)await Promise.resolve();f.timers.forEach(fn=>fn());
-    assert.equal((await pending).state,'note-unconfirmed');assert.equal(f.sends.length,1);assert.equal(f.notes.length,1);
-  });
-  await check('blank optional note sends only the video',async()=>{
-    const f=fixture();assert.equal((await f.api.send(work,'1|'+alice.uid,'  \n')).state,'sent');
-    assert.equal(f.sends.length,1);assert.equal(f.notes.length,0);
-  });
+
   console.log(`Native forward bridge: ${total} synthetic tests passed; real sends=0`);
-})().catch(e=>{console.error(e);process.exitCode=1;});
+})().catch(e => { console.error(e); process.exitCode = 1; });

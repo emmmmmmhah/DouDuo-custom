@@ -160,6 +160,9 @@ struct DYIMMessage: Equatable, Identifiable {
         /// 私信图片：服务端存的是 AES-256-GCM 加密文件，skey 为十六进制密钥（同官方 imageDecryptor）
         case image(url: URL?, width: Int, height: Int, skey: String)
         case video(itemID: String, cover: URL?, title: String, author: String, width: Int, height: Int)
+        /// 语音：type 17（明文）/ 109（加密）。skey 非空时音频文件用其做 AES-GCM 解密；durationMS 统一为毫秒，
+        /// durationHint 保留原始 duration 字段（便于诊断单位）。
+        case voice(url: URL?, durationMS: Int, skey: String, durationHint: Int)
         case recalled
         case system(String)
         case unsupported(Int)
@@ -176,6 +179,7 @@ struct DYIMMessage: Equatable, Identifiable {
             let t = (o["text"] as? String) ?? (o["tips"] as? String) ?? (o["hint_content"] as? String) ?? ""
             return .system(t.isEmpty ? "[系统消息]" : t)
         }
+        if let v = Self.voiceBody(o, type: type) { return v }
         if type == 7 || awe == 700 || awe == 0, let t = o["text"] as? String { return .text(t) }
         switch awe {
         case 500...599:
@@ -232,6 +236,68 @@ struct DYIMMessage: Equatable, Identifiable {
             return .unsupported(awe)
         }
     }
+    /// 语音消息识别（参考 voice_tr.py 的 _voice_resource）：
+    /// - 消息类型 17（明文语音）/ 109（加密语音）直接算语音；content 里 aweType 为 17/109 同理
+    /// - 其它类型必须带语音标记（duration / tkey / voice_wave / is_voice / ai_audio_text），
+    ///   并排除图片 2701..2704、文本 700、带 video.vid 的视频、awe 800..803 分享卡
+    /// - URL 提取顺序：resource_url.url_list → resource_url.url/uri → 顶层 url_list/uri/url（只认 http(s)）
+    private static func voiceBody(_ o: [String: Any], type: Int) -> Body? {
+        func intValue(_ v: Any?) -> Int? {
+            if let n = v as? NSNumber { return n.intValue }
+            if let text = v as? String { return Int(text) ?? (Double(text).map { Int($0) }) }
+            return nil
+        }
+        func text(_ v: Any?) -> String {
+            if let s = v as? String { return s }
+            if let n = v as? NSNumber { return n.stringValue }
+            return ""
+        }
+        func httpURL(_ s: String) -> URL? {
+            guard let u = URL(string: s), let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+            return u
+        }
+        let awe = intValue(o["aweType"]) ?? 0
+        let resourceAny = o["resource_url"]
+        var r: [String: Any] = [:]
+        if let d = resourceAny as? [String: Any] { r = d }
+        else if let s = resourceAny as? String, !s.isEmpty { r = ["url": s] }
+        let durationRaw = intValue(o["duration"]) ?? intValue(r["duration"])
+        let tkey = text(o["tkey"])
+        let voiceWave = text(o["voice_wave"])
+        let aiText = text(o["ai_audio_text"])
+        let isVoice = (r["is_voice"] as? NSNumber)?.boolValue ?? (o["is_voice"] as? NSNumber)?.boolValue ?? false
+        let explicit = isVoice || !tkey.isEmpty || !voiceWave.isEmpty || !aiText.isEmpty
+        let hasMarker = durationRaw != nil || explicit
+        let declared = type == 17 || type == 109 || awe == 17 || awe == 109
+        if !declared {
+            if (2701...2704).contains(awe), !explicit { return nil }
+            if awe == 700 || type == 7 { return nil }
+            if (800...803).contains(awe) { return nil }
+            if let video = o["video"] as? [String: Any], !text(video["vid"]).isEmpty, !explicit { return nil }
+            guard hasMarker else { return nil }
+            // 旧版本语音：没有类型字段，靠 duration / is_voice / tkey 等标记
+            if durationRaw == nil, !explicit { return nil }
+        }
+        var url: URL?
+        if let list = r["url_list"] as? [String], let first = list.first { url = httpURL(first) }
+        if url == nil {
+            for key in ["url", "uri"] {
+                if let s = r[key] as? String, let u = httpURL(s) { url = u; break }
+                if let n = r[key] as? NSNumber { url = httpURL(n.stringValue); if url != nil { break } }
+            }
+        }
+        if url == nil, let list = o["url_list"] as? [String], let first = list.first { url = httpURL(first) }
+        if url == nil {
+            for key in ["uri", "url"] {
+                if let s = o[key] as? String, let u = httpURL(s) { url = u; break }
+                if let n = o[key] as? NSNumber { url = httpURL(n.stringValue); if url != nil { break } }
+            }
+        }
+        let skey = text(r["skey"]).isEmpty ? text(o["skey"]) : text(r["skey"])
+        let raw = durationRaw ?? 0
+        let ms = raw >= 1000 ? raw : raw * 1000
+        return .voice(url: url, durationMS: ms, skey: skey, durationHint: raw)
+    }
     /// 分享卡片里带的作者标识：作品被作者隐藏、详情拿不到时，仍可用它打开作者主页
     var sharedAuthorIDs: (sec: String, uid: String) {
         let o = json
@@ -251,6 +317,9 @@ struct DYIMMessage: Equatable, Identifiable {
         case .sticker: "[表情]"
         case .image: "[图片]"
         case .video(_, _, let title, _, _, _): title.isEmpty ? "[视频]" : "[视频] " + title
+        case .voice(_, let durationMS, _, _):
+            let seconds = durationMS >= 1000 ? durationMS / 1000 : durationMS
+            seconds > 0 ? "[语音] \(seconds)″" : "[语音]"
         case .recalled: "[已撤回]"
         case .system(let t): t
         case .unsupported: "[消息]"
@@ -1191,7 +1260,7 @@ final class DYNativeIM {
                 let types = Set(msgs.map(\.type)).sorted().map(String.init).joined(separator: ",")
                 DYLiveModel.log("DDIMREAD msgs conv=\(c.id.suffix(6)) type=\(c.type) n=\(msgs.count) mine=\(mine) text=\(texts) types=\(types)")
                 let kinds = msgs.map { m -> String in
-                    switch m.body { case .text: "t"; case .sticker: "s"; case .image: "i"; case .video: "v"; case .recalled: "r"; case .system: "y"; case .unsupported(let a): "u\(a)" }
+                    switch m.body { case .text: "t"; case .sticker: "s"; case .image: "i"; case .video: "v"; case .voice: "a"; case .recalled: "r"; case .system: "y"; case .unsupported(let a): "u\(a)" }
                 }.joined(separator: ",")
                 let page2 = try? await DYNativeIM.shared.messagePage(c, before: msgs.map(\.index).min() ?? 0, limit: 20)
                 DYLiveModel.log("DDIMREAD kinds=\(kinds) idx=\(msgs.map(\.index).min() ?? 0)..\(msgs.map(\.index).max() ?? 0) page2=\(page2?.messages.count ?? -1) more=\(page2?.hasMore ?? false)")

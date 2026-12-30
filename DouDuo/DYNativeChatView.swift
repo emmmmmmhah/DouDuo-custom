@@ -273,6 +273,7 @@ struct DYNativeChatView: View {
             .onChange(of: bottomInset) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
         }
         .accessibilityIdentifier("douyin.messages.chat.native")
+        .onDisappear { DYVoicePlayback.shared.stop() }
         .onChange(of: bottomInset, initial: true) { _, v in
             #if DEBUG
             DYLiveModel.log("DDNATIVECHAT inset bottom=\(Int(v)) top=\(Int(topInset))")
@@ -381,6 +382,8 @@ struct DYNativeChatView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("视频 " + title)
+        case .voice(let url, let durationMS, let skey, _):
+            DYVoiceBubbleView(url: url, durationMS: durationMS, skey: skey)
         case .recalled:
             Text("消息已撤回").font(.caption).foregroundStyle(.secondary)
         case .system(let t):

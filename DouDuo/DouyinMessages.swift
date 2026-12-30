@@ -4770,10 +4770,15 @@ struct DYForwardOfficialScreen: View {
             guard let self else { return }
             let t0 = Date()
             let receipt = await self.send(to: contact, itemURL: item.webURL, note: note, item: item)
+            let resultMessage = self.message
             self.sendingInBackground = false; self.backgroundSend = nil
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             if receipt != nil {
-                DYActionHUD.show("已发送给 \(name)", icon: "paperplane.fill", duration: 2.5)
+                if resultMessage.contains("文字链接") {
+                    DYActionHUD.show(resultMessage, icon: "paperplane.fill", duration: 3)
+                } else {
+                    DYActionHUD.show("已发送给 \(name)", icon: "paperplane.fill", duration: 2.5)
+                }
             } else {
                 let why = self.message.hasPrefix("正在") || self.message.isEmpty ? "转发没有完成，尚未发送，请重试" : self.message
                 DYActionHUD.show(why, icon: "exclamationmark.circle.fill", duration: 3.5)
@@ -4784,7 +4789,7 @@ struct DYForwardOfficialScreen: View {
         return true
     }
     func send(to contact: DYForwardContact, itemURL: URL, note: String = "", item: DYAweme? = nil) async -> DYForwardReceipt? {
-        // 好友列表是原生的；发送只在总闸打开时才走私信接口直发，否则交给后台网页分享框（官方 confirmSharee）
+        // 好友列表是原生的；分享视频一律走官方 /chat 网页的 IM adapter（或官方文字通道），不再碰视频页的 confirmSharee
         if Self.nativeCard, DYNativeIM.directSendAllowed, !layoutFixture, let item, let conv = nativeConversationIDs[contact.id] {
             return await sendNative(to: contact, conversationID: conv, item: item, note: note)
         }
@@ -4804,79 +4809,43 @@ struct DYForwardOfficialScreen: View {
         #endif
         guard !layoutFixture else { message = "合成布局测试：未发送任何消息"; return nil }
         guard !sending, !requiresVerification(contact, itemURL: itemURL), contacts.contains(where: { $0.id == contact.id }) else { return nil }
+        guard let item else { message = "缺少作品信息，尚未发送"; return nil }
         let account = accountScope, target = itemURL.lastPathComponent
         var confirmed = false
         sendIssue = nil
         preparationCancelled = false; dispatched = false
-        sending = true; message = "正在准备转发…"
+        sending = true; message = "正在发送，请稍候…可关闭面板"
         idleRelease?.cancel(); idleRelease = nil
         defer { if accountScope == account { sending = false; dispatched = false; if !confirmed { sendIssue = message } } }
         await DYMessageCache.shared.prepare()
         guard DYMessageCache.shared.accountScope == account else { message = "登录账号已变化，尚未发送，请重新打开分享"; return nil }
-        let deadline = Date().addingTimeInterval(sendingInBackground ? 30 : 15)
-        // 原生选人时面板里没挂网页：没预热过就现建一个挂到看不见的小格子里
-        if web == nil, nativeOnly {
-            let w = retainedWeb ?? DYForwardWebContainer.makeWeb(model: self)
-            if retainedWeb == nil { retainedWeb = w }
-            web = w; w.navigationDelegate = self; w.uiDelegate = self
-            if w.window == nil { Self.park(w) }
-            DYLiveModel.log("DDFORWARD send web-create")
-        }
-        while web == nil && Date() < deadline {
-            guard !Task.isCancelled, !preparationCancelled, accountScope == account else { return nil }
-            try? await Task.sleep(for: .milliseconds(100))
-        }
-        guard let web, accountScope == account else { return nil }
-        // A navigation to this work may already be in flight. Do not restart it.
-        if expectedID != target || (web.url == nil && !web.isLoading) {
-            readyForSend = false; bridgeFailed = false; loginRequired = false; expectedID = target
-            web.load(URLRequest(url: itemURL))
-        } else if !readyForSend, !web.isLoading, web.url?.lastPathComponent == target {
-            openPanel()
-        }
-        while !readyForSend && Date() < deadline && !loginRequired && !bridgeFailed {
-            guard !Task.isCancelled, !preparationCancelled, accountScope == account, expectedID == target else { return nil }
-            try? await Task.sleep(for: .milliseconds(100))
-        }
-        guard !Task.isCancelled, !preparationCancelled, accountScope == account, expectedID == target else { return nil }
-        guard readyForSend else { message = loginRequired ? "请先登录抖音，尚未发送" : "转发组件尚未就绪，尚未发送，请稍后重试"; return nil }
+        guard !Task.isCancelled, !preparationCancelled else { message = "已取消，尚未发送"; return nil }
         dispatched = true
-        message = "正在发送，请稍候…可关闭面板"
-        do {
-            let raw = try await web.callAsyncJavaScript(
-                "return JSON.stringify(await window.__ddNativeForward.send(expected, recipient, note));",
-                arguments: ["expected": expectedID, "recipient": contact.id, "note": note], contentWorld: .page) as? String
-            guard accountScope == account, expectedID == target else { return nil }
-            let data = raw?.data(using: .utf8)
-            let response = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] }
-            if ["unconfirmed", "note-rejected", "note-unconfirmed"].contains(response?["state"] ?? "unconfirmed") {
-                unconfirmedShares.insert(account + "|" + target + "|" + contact.id)
-            }
-            switch response?["state"] {
-            case "sent":
-                if let receipt = DYForwardReceipt(state: response?["state"], source: response?["source"], contact: contact,
-                    workID: target, accountScope: account) {
-                    confirmed = true
-                    message = "分享成功"
-                    return receipt
-                }
-                message = "发送未确认，请到抖音消息核对，勿重复发送"
-            case "note-unavailable": message = "捎句话暂不可用，尚未发送，请稍后重试或清空附言"
-            case "note-rejected": message = "视频已分享，但捎句话未发送成功，请到消息中核对，勿重复分享"
-            case "note-unconfirmed": message = "视频已分享，捎句话发送结果未确认，请到消息中核对，勿重复分享"
-            case "rejected": message = "抖音未接受本次转发，请到消息中核对"
-            case "missing-recipient" where contact.kind == 2: message = "这个群暂时只能在抖音 App 里转发，尚未发送"
-            case "missing-recipient" where Self.nativeCard: message = "网页分享列表里没有这位朋友，尚未发送；可在抖音 App 里转发"
-            case "not-ready", "wrong-work", "missing-recipient": message = "当前作品或朋友列表已变化，请重新打开转发"
-            default: message = "发送未确认，请到抖音消息核对，勿重复发送"
-            }
-            DYLiveModel.log("DDFORWARD send=\(response?["state"] ?? "unconfirmed") kind=\(contact.kind) source=\(response?["source"] ?? "unknown") elapsed_ms=\(response?["elapsed_ms"] ?? "unknown")")
-        } catch {
-            guard accountScope == account, expectedID == target else { return nil }
+        let outcome = await DYForwardOfficialSender.send(contact: contact, item: item, itemURL: itemURL, note: note,
+                                                          conversationID: nativeConversationIDs[contact.id])
+        guard accountScope == account else { return nil }
+        switch outcome {
+        case .cardSent:
+            confirmed = true
+            message = "分享成功"
+            DYLiveModel.log("DDFORWARD send=card-sent kind=\(contact.kind)")
+            return DYForwardReceipt(state: "sent", source: "callback", contact: contact, workID: target, accountScope: account)
+        case .textSent:
+            confirmed = true
+            message = "已用安全文字链接发送（防风控）"
+            DYLiveModel.log("DDFORWARD send=text-fallback kind=\(contact.kind)")
+            return DYForwardReceipt(state: "sent", source: "callback", contact: contact, workID: target, accountScope: account)
+        case .cardSentNoteFailed:
+            message = "视频已分享，但捎句话未发送成功，请到消息中核对，勿重复分享"
+            unconfirmedShares.insert(account + "|" + target + "|" + contact.id)
+            DYLiveModel.log("DDFORWARD send=note-failed kind=\(contact.kind)")
+        case .rejected(let why):
+            message = "尚未发送：\(why)"
+            DYLiveModel.log("DDFORWARD send=rejected kind=\(contact.kind) why=\(why)")
+        case .unconfirmed(let why):
             message = "发送未确认，请到抖音消息核对，勿重复发送"
             unconfirmedShares.insert(account + "|" + target + "|" + contact.id)
-            let failure = error as NSError
-            DYLiveModel.log("DDFORWARD send=unconfirmed source=webkit code=\(failure.code)")
+            DYLiveModel.log("DDFORWARD send=unconfirmed kind=\(contact.kind) why=\(why)")
         }
         return nil
     }
@@ -5281,21 +5250,27 @@ struct DYForwardOfficialScreen: View {
     (() => {
       if (window.__ddOfficialIM) return;
       let runtime;
-      window.__ddOfficialIM = () => {
+      const ensureRuntime = () => {
         try {
           if (!runtime) {
             const chunks = window.webpackChunkdouyin_web;
             if (!Array.isArray(chunks)) return null;
             chunks.push([['dd-forward-' + Date.now()], {}, loader => { runtime = loader; }]);
           }
-          if (!runtime?.m) return null;
-          const modules = Object.entries(runtime.m);
+          return runtime?.m ? runtime : null;
+        } catch (_) { return null; }
+      };
+      window.__ddOfficialIM = () => {
+        try {
+          const r = ensureRuntime();
+          if (!r) return null;
+          const modules = Object.entries(r.m);
           const adapterModules = modules.filter(([, factory]) => {
             const source = String(factory);
             return source.includes('"getConversationByIdWithOnlineAsync"') && source.includes('"sendMessage"') && source.includes('"openConversation"');
           });
           if (adapterModules.length !== 1) return null;
-          const adapter = Object.values(runtime(adapterModules[0][0])).find(value =>
+          const adapter = Object.values(r(adapterModules[0][0])).find(value =>
             typeof value?.sendMessage === 'function' && typeof value?.openConversation === 'function' &&
             typeof value?.getConversationByIdWithOnlineAsync === 'function');
           if (!adapter) return null;
@@ -5303,15 +5278,54 @@ struct DYForwardOfficialScreen: View {
             const source = String(factory);
             return source.includes('mention_users') && source.includes('textExtra') && source.includes('AWEME_TEXT') && source.includes('referenceHint');
           });
-          const builders = builderModules.flatMap(([id]) => Object.values(runtime(id))).filter(value =>
+          const builders = builderModules.flatMap(([id]) => Object.values(r(id))).filter(value =>
             typeof value === 'function' && String(value).includes('mention_users') && String(value).includes('textExtra') && String(value).includes('AWEME_TEXT'));
           return {adapter, buildText: builders.length === 1 ? builders[0] : null};
         } catch (_) { return null; }
       };
-    })();
+      // 官方作品卡消息构造器：在 webpack 模块里找工厂源码含 AWEME_VIDEO/ShareAweme 且含 itemId 的导出函数。
+      // 找不到、调用抛错、或产出的 content.itemId 不匹配目标作品，一律返回 null（调用方 fail-closed）。
+      window.__ddOfficialVideoCard = card => {
+        try {
+          const r = ensureRuntime();
+          if (!r) return null;
+          const modules = Object.entries(r.m);
+          const builders = modules.filter(([, factory]) => {
+            const source = String(factory);
+            return (source.includes('AWEME_VIDEO') || source.includes('ShareAweme')) && source.includes('itemId');
+          }).flatMap(([id]) => {
+            try { return Object.values(r(id)); } catch (_) { return []; }
+          }).filter(value => typeof value === 'function' &&
+            (String(value).includes('AWEME_VIDEO') || String(value).includes('ShareAweme')));
+          if (!builders.length) return null;
+          const itemId = String(card?.itemId ?? '');
+          if (!itemId) return null;
+          const validate = out => {
+            if (!out || typeof out !== 'object') return null;
+            if (typeof out.content !== 'string') return null;
+            try {
+              const body = JSON.parse(out.content);
+              if (String(body.itemId ?? body.aweme_id ?? '') !== itemId) return null;
+              if (out.type !== 8 && body.aweType !== 800 && body.awemeType !== 0) return null;
+              return {type: 8, content: out.content};
+            } catch (_) { return null; }
+          };
+          const inputs = [card, {awemeInfo: card}, {aweme: card}];
+          for (const build of builders.slice(0, 6)) {
+            for (const input of inputs) {
+              try {
+                const ok = validate(build(input));
+                if (ok) return ok;
+              } catch (_) {}
+            }
+          }
+          return null;
+        } catch (_) { return null; }
+      };
+    })()
     """#
 
-    /// 原生层只读官网联系人；发送复用官网ShareeList.confirmSharee及其业务回执。
+    /// 原生层只读官网联系人；发送不再走视频页的 confirmSharee（见 DYForwardOfficialSender）。
     static let nativeBridgeJS = officialRuntimeJS + #"""
     (() => {
       const identifier = value => {
@@ -5334,21 +5348,18 @@ struct DYForwardOfficialScreen: View {
           if (top.stateNode?.current && top.stateNode.current !== top && root.alternate) root = root.alternate;
         }
         const stack = root ? [root] : [], seen = new Set();
-        let store = null, list = null, confirm = null;
+        let store = null, list = null;
         while (stack.length && seen.size < 5000) {
           const node = stack.pop(); if (!node || seen.has(node)) continue; seen.add(node);
           const p = node.memoizedProps || {};
           if (p.shareStore && p.shareStore.awemeInfo) store = p.shareStore;
           if (Array.isArray(p.value?.mixedList)) list = p.value.mixedList;
-          // ShareeList给行组件的同名包装会吞掉第四参；只选拥有业务回执的列表层。
-          if (typeof p.confirmSharee === 'function' && typeof p.closeBoard === 'function' &&
-              typeof p.handleShareSuccess === 'function' && typeof p.handleShareError === 'function') confirm = p.confirmSharee;
           if (node.child) stack.push(node.child);
           if (node !== root && node.sibling) stack.push(node.sibling);
         }
-        if (!store || !list || !confirm) return {state: 'not-ready'};
+        if (!store || !list) return {state: 'not-ready'};
         if (identifier(store.awemeInfo.awemeId) !== expected) return {state: 'wrong-work'};
-        return {state: list.length ? 'ready' : 'empty', store, list, confirm};
+        return {state: list.length ? 'ready' : 'empty', store, list};
       }
       let peopleBaseline = new Map(), peopleHasBaseline = false, peopleSequence = 0, peoplePending = null;
       const peopleNonce = Date.now() + '-' + Math.random();
@@ -5375,64 +5386,7 @@ struct DYForwardOfficialScreen: View {
           peopleBaseline = peoplePending.rows; peopleHasBaseline = true; peoplePending = null;
           return true;
         },
-        async send(expected, recipient, note = '') {
-          let snapshot = inspect(expected), user = null;
-          for (let attempt = 0; attempt < 40; attempt++) {
-            if (snapshot.state === 'ready') user = snapshot.list.find(row => key(row) === recipient) || null;
-            if (user || !['ready', 'not-ready', 'empty'].includes(snapshot.state)) break;
-            await new Promise(resolve => setTimeout(resolve, 200));
-            snapshot = inspect(expected);
-          }
-          if (snapshot.state !== 'ready') return {state: snapshot.state};
-          if (!user) return {state: 'missing-recipient'};
-          if (typeof note !== 'string') return {state: 'note-unavailable'};
-          const hasNote = !!note.trim(), official = hasNote ? window.__ddOfficialIM?.() : null;
-          let textMessage;
-          if (hasNote) {
-            if (!official?.buildText) return {state: 'note-unavailable'};
-            try { textMessage = official.buildText({text: note}); } catch (_) { return {state: 'note-unavailable'}; }
-            try {
-              if (!textMessage || JSON.parse(textMessage.content).text !== note) return {state: 'note-unavailable'};
-            } catch (_) { return {state: 'note-unavailable'}; }
-          }
-          const videoResult = await new Promise(resolve => {
-            let complete = false;
-            const started = Date.now();
-            const finish = (state, source) => {
-              if (complete) return;
-              complete = true; clearTimeout(timer);
-              resolve({state, source, elapsed_ms: String(Date.now() - started)});
-            };
-            const timer = setTimeout(() => finish('unconfirmed', 'timeout'), 20000);
-            try {
-              const pending = snapshot.confirm(user, kind(user) === 2 ? 'group' : 'user', snapshot.list,
-                response => finish(response?.success === true ? 'sent' : response?.success === false ? 'rejected' : 'unconfirmed', 'callback'));
-              // 精确列表层的第四参由官方afterSend/onSendFinished调用，兼容新旧SDK。
-              // Promise完成只代表函数返回，不是发送成功。
-              Promise.resolve(pending).catch(() => finish('unconfirmed', 'exception'));
-            } catch (e) { finish('unconfirmed', 'exception'); }
-          });
-          if (videoResult.state !== 'sent' || !hasNote) return videoResult;
-          // Optional note follows the confirmed video via the same official IM
-          // adapter. Never repeat the video if the note fails or times out.
-          return await new Promise(resolve => {
-            let complete = false;
-            const finish = (state, source) => {
-              if (complete) return;
-              complete = true; clearTimeout(timer); resolve({state, source});
-            };
-            const timer = setTimeout(() => finish('note-unconfirmed', 'timeout'), 20000);
-            try {
-              const target = kind(user) === 2 ? {conversationId: identifier(user.uid)} : {uid: identifier(user.uid)};
-              const pending = official.adapter.sendMessage({...target, conversationType: kind(user), messageInfo: textMessage,
-                options: {enter_method: 'share_board', beforeSend: () => {}, afterSend: result => {
-                  const success = result?.[0]?.[0]?.res?.success;
-                  finish(success === true ? 'sent' : success === false ? 'note-rejected' : 'note-unconfirmed', 'callback');
-                }}});
-              Promise.resolve(pending).catch(() => finish('note-unconfirmed', 'exception'));
-            } catch (_) { finish('note-unconfirmed', 'exception'); }
-          });
-        }
+
       };
     })()
     """#
