@@ -86,7 +86,7 @@ enum DYForwardOfficialSender {
         let state: String
         do {
             let raw = try await web.callAsyncJavaScript(Self.cardSendJS, arguments: [
-                "cardJSON": cardJSON, "kindArg": contact.kind, "targetIDArg": target,
+                "cardJSON": cardJSON, "kindArg": contact.kind, "targetIDArg": target.id,
                 "noteArg": note, "convIDArg": conversationID ?? "",
             ], contentWorld: .page) as? String
             state = Self.parseState(raw)
