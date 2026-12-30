@@ -1,0 +1,166 @@
+name: Custom DouDuo IPA Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Variant tag label (BASE / A / B)"
+        required: true
+        default: "BASE"
+      release_tag:
+        description: "Release tag to create, e.g. v3.3.0-fixA1"
+        required: true
+        default: "v3.3.0-base-warmup"
+      app_name:
+        description: "Home screen display name, e.g. 抖多A"
+        required: true
+        default: "抖多"
+      bundle_id:
+        description: "Product bundle identifier"
+        required: true
+        default: "me.rrmm.douduo.base"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-doudou-${{ inputs.variant }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 选择 Xcode 并检查 iOS SDK
+        run: |
+          set -euo pipefail
+          CANDIDATE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$CANDIDATE" ] || { echo "::error::runner 上没有 Xcode"; exit 1; }
+          sudo xcode-select -s "$CANDIDATE"
+          xcodebuild -version
+          SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iphoneos SDK = $SDK"
+          MAJOR=${SDK%%.*}
+          if [ "$MAJOR" -lt 27 ]; then
+            echo "::error::iOS SDK $SDK < 27，编不了"; exit 1
+          fi
+
+      - name: 安装 XcodeGen
+        run: |
+          brew install xcodegen || brew upgrade xcodegen
+          xcodegen --version
+
+      - name: 还原 VLCKit
+        id: vlckit
+        uses: actions/cache@v4
+        with:
+          path: Vendor/VLCKit/VLCKit-all.xcframework
+          key: vlckit-3.7.5-${{ runner.os }}-${{ runner.arch }}
+
+      - name: 下载 VLCKit
+        if: steps.vlckit.outputs.cache-hit != 'true'
+        run: sh scripts/fetch-vlckit.sh
+
+      - name: 生成工程
+        run: xcodegen generate
+
+      - name: 编译（不签名）
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild \
+            -project DouDuo.xcodeproj \
+            -scheme DouDuo \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/DouDuo.xcarchive \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            PRODUCT_BUNDLE_IDENTIFIER="${{ inputs.bundle_id }}" \
+            INFOPLIST_KEY_CFBundleDisplayName="${{ inputs.app_name }}" \
+            archive > build.log 2>&1 || {
+              echo "::error::编译失败，下面是诊断信息"
+              echo "===== build.log 总行数 ====="
+              wc -l build.log || true
+              echo "===== error 行（全部，不截断）====="
+              grep -nE "(: error:|fatal error|Failed frontend|Stack dump|submit a bug|Segmentation|signal|Assertion|PLEASE)" build.log | head -200 || true
+              echo "===== 日志尾部 ====="
+              tail -200 build.log
+              exit 1
+            }
+          tail -20 build.log
+
+      - name: 打包并生成软件源 JSON
+        run: |
+          set -euo pipefail
+          APP="build/DouDuo.xcarchive/Products/Applications/DouDuo.app"
+          ls -la "$APP" | head -20
+          python3 scripts/package_unsigned.py "$APP" build/ipa
+          IPA_SRC=$(ls build/ipa/*.ipa | head -1)
+          TAG="${{ inputs.release_tag }}"
+          VARIANT="${{ inputs.variant }}"
+          mkdir -p dist
+          cp "$IPA_SRC" "dist/DouDuo-${VARIANT}-${TAG}.ipa"
+          SIZE=$(stat -f%z "dist/DouDuo-${VARIANT}-${TAG}.ipa")
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
+          BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          NAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Info.plist")
+          echo "IPA_NAME=DouDuo-${VARIANT}-${TAG}.ipa" >> "$GITHUB_ENV"
+          echo "IPA_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "IPA_BID=$BID" >> "$GITHUB_ENV"
+          echo "IPA_NAME_CN=$NAME" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import json, os
+          ipa = os.environ["IPA_NAME"]
+          tag = "${{ inputs.release_tag }}"
+          repo = "emmmmmmhah/DouDuo-custom"
+          dl = f"https://gh-proxy.com/https://github.com/{repo}/releases/download/{tag}/{ipa}"
+          ver = os.environ["IPA_VERSION"]
+          bid = os.environ["IPA_BID"]
+          name = os.environ["IPA_NAME_CN"]
+          d = {
+            "name": f"{name}（定制版源）",
+            "iconURL": f"https://dl.oneduo.app/douduo/app-icon.png",
+            "apps": [{
+              "name": name,
+              "bundleIdentifier": bid,
+              "developerName": "Custom",
+              "subtitle": "定制版",
+              "category": "social",
+              "versions": [{
+                "version": ver,
+                "buildVersion": ver,
+                "date": "2026-12-30",
+                "downloadURL": dl,
+                "size": None
+              }]
+            }]
+          }
+          # size must be int; read from env via pass
+          import pathlib
+          sz = int(pathlib.Path("dist/" + ipa).stat().st_size)
+          d["apps"][0]["versions"][0]["size"] = sz
+          open("dist/source.json", "w").write(json.dumps(d, ensure_ascii=False, indent=2))
+          print(json.dumps(d, ensure_ascii=False)[:400])
+          PY
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            --title "DouDuo 定制 ${{ inputs.variant }} ($TAG)" \
+            --notes "变体 ${{ inputs.variant }}，桌面名 ${{ inputs.app_name }}，Bundle ID ${{ inputs.bundle_id }}，未签名 IPA 需用 iLoader X 签名安装。" \
+            "dist/${IPA_NAME}" "dist/source.json"
