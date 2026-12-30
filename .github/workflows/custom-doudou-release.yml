@@ -24,7 +24,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: custom-doudou-${ inputs.variant }
+  group: custom-doudou-${{ inputs.variant }}
   cancel-in-progress: false
 
 jobs:
@@ -58,7 +58,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Vendor/VLCKit/VLCKit-all.xcframework
-          key: vlckit-3.7.5-${ runner.os }-${ runner.arch }
+          key: vlckit-3.7.5-${{ runner.os }}-${{ runner.arch }}
 
       - name: 下载 VLCKit
         if: steps.vlckit.outputs.cache-hit != 'true'
@@ -84,8 +84,8 @@ jobs:
             CODE_SIGN_ENTITLEMENTS="" \
             DEVELOPMENT_TEAM="" \
             PROVISIONING_PROFILE_SPECIFIER="" \
-            PRODUCT_BUNDLE_IDENTIFIER="${ inputs.bundle_id }" \
-            INFOPLIST_KEY_CFBundleDisplayName="${ inputs.app_name }" \
+            PRODUCT_BUNDLE_IDENTIFIER="${{ inputs.bundle_id }}" \
+            INFOPLIST_KEY_CFBundleDisplayName="${{ inputs.app_name }}" \
             archive > build.log 2>&1 || {
               echo "::error::编译失败"
               grep -nE "(: error:|fatal error|Failed frontend)" build.log | head -100 || true
@@ -101,12 +101,12 @@ jobs:
           python3 scripts/package_unsigned.py "$APP" build/ipa
           IPA_SRC=$(ls build/ipa/*.ipa | head -1)
           mkdir -p dist
-          IPA_NAME="DouDuo-${ inputs.variant }-${ inputs.release_tag }.ipa"
+          IPA_NAME="DouDuo-${{ inputs.variant }}-${{ inputs.release_tag }}.ipa"
           cp "$IPA_SRC" "dist/$IPA_NAME"
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
           BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
           NAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Info.plist")
-          export IPA_NAME IPA_VERSION="$VERSION" IPA_BID="$BID" IPA_NAME_CN="$NAME" RELEASE_TAG="${ inputs.release_tag }"
+          export IPA_NAME IPA_VERSION="$VERSION" IPA_BID="$BID" IPA_NAME_CN="$NAME" RELEASE_TAG="${{ inputs.release_tag }}"
           import json, os, pathlib
           ipa = os.environ["IPA_NAME"]
           ver = os.environ["IPA_VERSION"]
@@ -143,9 +143,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="${ inputs.release_tag }"
+          TAG="${{ inputs.release_tag }}"
           gh release create "$TAG" \
             --target "$GITHUB_SHA" \
-            --title "DouDuo ${ inputs.app_name } ($TAG)" \
-            --notes "定制版，桌面名 ${ inputs.app_name }，Bundle ID ${ inputs.bundle_id }，未签名 IPA 需用 iLoader X 签名安装。" \
+            --title "DouDuo ${{ inputs.app_name }} ($TAG)" \
+            --notes "定制版，桌面名 ${{ inputs.app_name }}，Bundle ID ${{ inputs.bundle_id }}，未签名 IPA 需用 iLoader X 签名安装。" \
             "dist/${IPA_NAME}" "dist/source.json"
