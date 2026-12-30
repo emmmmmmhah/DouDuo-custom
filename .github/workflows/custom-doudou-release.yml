@@ -42,6 +42,7 @@ jobs:
           sudo xcode-select -s "$CANDIDATE"
           xcodebuild -version
           SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          ls -d /Applications/Xcode*.app || true
           echo "iphoneos SDK = $SDK"
           MAJOR=${SDK%%.*}
           if [ "$MAJOR" -lt 27 ]; then

@@ -5317,10 +5317,10 @@ struct DYForwardOfficialScreen: View {
               const body = JSON.parse(out.content);
               if (String(body.itemId ?? body.aweme_id ?? '') !== itemId) return null;
               if (out.type !== 8 && body.aweType !== 800 && body.awemeType !== 0) return null;
-              return {type: 8, content: out.content};
+              return out;
             } catch (_) { return null; }
           };
-          const inputs = [card, {awemeInfo: card}, {aweme: card}];
+          const inputs = [itemId, card, Object.assign({}, card, {itemId: itemId}), {awemeInfo: card}, {aweme: card}];
           for (const build of builders.slice(0, 6)) {
             for (const input of inputs) {
               try {

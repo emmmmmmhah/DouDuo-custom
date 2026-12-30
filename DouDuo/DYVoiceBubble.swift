@@ -37,7 +37,7 @@ final class DYVoicePlayback: ObservableObject {
         }
         currentKey = key
         do {
-            let (file, bytes) = try await localFile(url: url, skey: skey)
+            let file = try await localFile(url: url, skey: skey)
             guard currentKey == key, !Task.isCancelled else { return }
             let item = AVPlayerItem(url: file)
             let p = AVPlayer(playerItem: item)
@@ -74,17 +74,26 @@ final class DYVoicePlayback: ObservableObject {
         if currentKey == key { stop() }
     }
 
-    private func localFile(url: URL, skey: String) async throws -> (URL, Int) {
+    private static func ext(for data: Data) -> String {
+        guard data.count >= 12 else { return "m4a" }
+        let b0 = [UInt8](data.prefix(12))
+        if b0[4] == 0x66, b0[5] == 0x74, b0[6] == 0x79, b0[7] == 0x70 { return "m4a" } // ftyp (mp4)
+        if b0[0] == 0x49, b0[1] == 0x44, b0[2] == 0x33 { return "mp3" } // ID3
+        if b0[0] == 0xFF, (b0[1] & 0xE0) == 0xE0, (b0[1] & 0x06) == 0x00 { return "aac" } // ADTS
+        if b0[0] == 0xFF, (b0[1] & 0xE0) == 0xE0 { return "mp3" } // MPEG frame sync
+        if b0[0] == 0x4F, b0[1] == 0x67, b0[2] == 0x67, b0[3] == 0x53 { return "ogg" } // OggS
+        return "m4a"
+    }
+
+    private func localFile(url: URL, skey: String) async throws -> URL {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("native-chat-voice", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let name = SHA256.hash(data: Data((url.absoluteString + "|" + skey).utf8))
             .map { String(format: "%02x", $0) }.joined()
-        let file = dir.appendingPathComponent(name + ".m4a")
-        if FileManager.default.fileExists(atPath: file.path) {
-            let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue ?? 0
-            return (file, size)
-        }
+        // 已缓存任意扩展名则直接复用
+        let existing = (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?.first(where: { $0.hasPrefix(name + ".") })
+        if let existing { return dir.appendingPathComponent(existing) }
         let (data, resp) = try await URLSession.shared.data(from: url)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 200
         guard status == 200, !data.isEmpty else {
@@ -95,12 +104,12 @@ final class DYVoicePlayback: ObservableObject {
             if let decrypted = DYEncryptedImageCache.decrypt(data, hexKey: skey) {
                 plain = decrypted
             } else {
-                // 个别语音文件可能没有 GCM 封装头：原样落盘让 AVPlayer 试一次（不重试下载）
-                DYLiveModel.log("DDVOICE decrypt fail bytes=\(data.count) key=\(skey.count)")
+                DYLiveModel.log("DDVOICE decrypt fail bytes=\(data.count) keylen=\(skey.count)")
             }
         }
+        let file = dir.appendingPathComponent(name + "." + Self.ext(for: plain))
         try plain.write(to: file, options: .atomic)
-        return (file, plain.count)
+        return file
     }
 }
 
@@ -146,6 +155,5 @@ struct DYVoiceBubbleView: View {
         .buttonStyle(.plain)
         .accessibilityLabel("语音 \(seconds) 秒")
         .accessibilityHint(url == nil ? "这条语音无法播放" : (playing ? "暂停语音" : "播放语音"))
-        .onDisappear { playback.stopIfCurrent(key: key) }
     }
 }
