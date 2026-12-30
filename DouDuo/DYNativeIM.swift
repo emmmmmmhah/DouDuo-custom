@@ -317,9 +317,7 @@ struct DYIMMessage: Equatable, Identifiable {
         case .sticker: "[表情]"
         case .image: "[图片]"
         case .video(_, _, let title, _, _, _): title.isEmpty ? "[视频]" : "[视频] " + title
-        case .voice(_, let durationMS, _, _):
-            let seconds = durationMS >= 1000 ? durationMS / 1000 : durationMS
-            seconds > 0 ? "[语音] \(seconds)″" : "[语音]"
+        case .voice(_, let durationMS, _, _): (durationMS >= 1000 ? durationMS / 1000 : durationMS) > 0 ? "[语音] \((durationMS >= 1000 ? durationMS / 1000 : durationMS))″" : "[语音]"
         case .recalled: "[已撤回]"
         case .system(let t): t
         case .unsupported: "[消息]"
