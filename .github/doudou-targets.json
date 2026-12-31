@@ -1,0 +1,14 @@
+{
+  "A": {
+    "branch": "fix-a",
+    "variant": "A",
+    "tag": "v3.3.0-fixA2",
+    "bundle_id": "me.rrmm.douduo.a"
+  },
+  "B": {
+    "branch": "fix-b",
+    "variant": "B",
+    "tag": "v3.3.0-fixB2",
+    "bundle_id": "me.rrmm.douduo.b"
+  }
+}
