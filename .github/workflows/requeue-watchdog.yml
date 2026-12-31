@@ -1,63 +1,83 @@
-name: Cloud requeue watchdog
+name: Cloud requeue chain
 on:
-  schedule:
-    - cron: "*/10 * * * *"
   workflow_dispatch:
+  schedule:
+    - cron: "17 */3 * * *"
 
 permissions:
   actions: write
   contents: read
 
 concurrency:
-  group: cloud-requeue-watchdog
+  group: cloud-requeue-chain
   cancel-in-progress: false
 
 jobs:
-  check:
+  chain:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 330
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-      - name: Ensure A/B stay queued without phone dependency
+      - name: Long-running server-side queue keeper for DouDuo A and B
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 - <<'PY'
-          import json, os, time, urllib.request, urllib.error
+          python3 -u - <<'PY'
+          import base64, json, os, time, urllib.request, urllib.error
           tok = os.environ["GH_TOKEN"]
           repo = "emmmmmmhah/DouDuo-custom"
+          
           def call(method, path, body=None):
-              url = f"https://api.github.com/repos/{repo}{path}"
-              req = urllib.request.Request(url, data=(json.dumps(body).encode() if body is not None else None), headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json", "User-Agent": "cloud-wd"}, method=method)
+              url = f"https://api.github.com/repos/{repo}{path}" if path.startswith("/") else path
+              req = urllib.request.Request(url, data=(json.dumps(body).encode() if body is not None else None),
+                  headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json", "User-Agent": "chain-wd"}, method=method)
               try:
                   r = urllib.request.urlopen(req, timeout=30)
                   raw = r.read().decode()
                   return r.status, (json.loads(raw) if raw else {})
               except urllib.error.HTTPError as e:
                   return e.code, e.read().decode()
-          targets = json.load(open(".github/doudou-targets.json"))
-          active_states = ("queued", "in_progress", "pending", "waiting")
+              except Exception as e:
+                  return -1, str(e)
+          
+          start = time.time()
+          deadline = start + 315 * 60
           wf = "/actions/workflows/custom-doudou-release.yml"
-          for k, v in targets.items():
-              if v.get("done"):
-                  print(k, "marked done, skip"); continue
-              code, rel = call("GET", f"/releases/tags/{v['tag']}")
-              if code == 200 and any(a["name"].endswith(".ipa") for a in rel.get("assets", [])):
-                  print(k, "IPA already in release, done"); continue
-              code, runs = call("GET", f"{wf}/runs?branch={v['branch']}&per_page=8")
-              runs = runs.get("workflow_runs", [])
-              if any(r["status"] in active_states for r in runs):
-                  print(k, "already active in queue/progress"); continue
-              if runs:
-                  last = runs[0]
-                  jcode, jraw = call("GET", f"/actions/runs/{last['id']}/jobs")
-                  jobs = jraw.get("jobs", []) if jcode == 200 else []
-                  ran_on_machine = any(j.get("runner_name") and j.get("steps") for j in jobs)
-                  if ran_on_machine and last.get("conclusion") != "cancelled":
-                      print(f"{k} LAST RUN RAN ON MACHINE AND FAILED ({last['id']}) -> NEEDS_CODE_FIX, stop auto-requeue"); continue
-              body = {"ref": v["branch"], "inputs": {"variant": v["variant"], "release_tag": v["tag"], "app_name": "抖音", "bundle_id": v["bundle_id"]}}
-              code, _ = call("POST", f"{wf}/dispatches", body)
-              print(k, "requeued dispatch http", code)
+          active_states = ("queued", "in_progress", "pending", "waiting")
+          notified_fix = set()
+          cycle = 0
+          while time.time() < deadline:
+              cycle += 1
+              st, cfile = call("GET", "/contents/.github/doudou-targets.json?ref=main")
+              targets = json.loads(base64.b64decode(cfile["content"]).decode()) if st == 200 else {}
+              for k, v in targets.items():
+                  if v.get("done"):
+                      continue
+                  code, rel = call("GET", f"/releases/tags/{v['tag']}")
+                  if code == 200 and any(a["name"].endswith(".ipa") for a in rel.get("assets", [])):
+                      print(f"[{cycle}] {k} IPA already published ({v['tag']}), done", flush=True)
+                      continue
+                  _, runs = call("GET", f"{wf}/runs?branch={v['branch']}&per_page=8")
+                  runs = runs.get("workflow_runs", []) if isinstance(runs, dict) else []
+                  if any(r["status"] in active_states for r in runs):
+                      print(f"[{cycle}] {k} active in queue/progress", flush=True)
+                      continue
+                  if runs:
+                      last = runs[0]
+                      jcode, jraw = call("GET", f"/actions/runs/{last['id']}/jobs")
+                      jobs = jraw.get("jobs", []) if jcode == 200 else []
+                      ran_on_machine = any(j.get("runner_name") and j.get("steps") for j in jobs)
+                      if ran_on_machine and last.get("conclusion") != "cancelled":
+                          key = (k, last["id"])
+                          if key not in notified_fix:
+                              notified_fix.add(key)
+                              print(f"[{cycle}] {k} NEEDS_CODE_FIX run={last['id']} sha={last['head_sha'][:8]} (paused auto-requeue)", flush=True)
+                          continue
+                  body = {"ref": v["branch"], "inputs": {"variant": v["variant"], "release_tag": v["tag"], "app_name": "抖音", "bundle_id": v["bundle_id"]}}
+                  code, _ = call("POST", f"{wf}/dispatches", body)
+                  print(f"[{cycle}] {k} REQUEUED tag={v['tag']} http={code}", flush=True)
+              time.sleep(45)
+          
+          print("Reached 315min handoff, dispatching next chain job...", flush=True)
+          code, _ = call("POST", "/actions/workflows/requeue-watchdog.yml/dispatches", {"ref": "main"})
+          print("Self handoff dispatch http", code, flush=True)
           PY
