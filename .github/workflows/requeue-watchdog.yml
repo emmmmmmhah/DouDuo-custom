@@ -60,4 +60,4 @@ jobs:
               body = {"ref": v["branch"], "inputs": {"variant": v["variant"], "release_tag": v["tag"], "app_name": "抖音", "bundle_id": v["bundle_id"]}}
               code, _ = call("POST", f"{wf}/dispatches", body)
               print(k, "requeued dispatch http", code)
-PY
+          PY
