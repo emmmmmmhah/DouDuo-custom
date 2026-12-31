@@ -1,0 +1,63 @@
+name: Cloud requeue watchdog
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: cloud-requeue-watchdog
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Ensure A/B stay queued without phone dependency
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+          tok = os.environ["GH_TOKEN"]
+          repo = "emmmmmmhah/DouDuo-custom"
+          def call(method, path, body=None):
+              url = f"https://api.github.com/repos/{repo}{path}"
+              req = urllib.request.Request(url, data=(json.dumps(body).encode() if body is not None else None), headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json", "User-Agent": "cloud-wd"}, method=method)
+              try:
+                  r = urllib.request.urlopen(req, timeout=30)
+                  raw = r.read().decode()
+                  return r.status, (json.loads(raw) if raw else {})
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()
+          targets = json.load(open(".github/doudou-targets.json"))
+          active_states = ("queued", "in_progress", "pending", "waiting")
+          wf = "/actions/workflows/custom-doudou-release.yml"
+          for k, v in targets.items():
+              if v.get("done"):
+                  print(k, "marked done, skip"); continue
+              code, rel = call("GET", f"/releases/tags/{v['tag']}")
+              if code == 200 and any(a["name"].endswith(".ipa") for a in rel.get("assets", [])):
+                  print(k, "IPA already in release, done"); continue
+              code, runs = call("GET", f"{wf}/runs?branch={v['branch']}&per_page=8")
+              runs = runs.get("workflow_runs", [])
+              if any(r["status"] in active_states for r in runs):
+                  print(k, "already active in queue/progress"); continue
+              if runs:
+                  last = runs[0]
+                  jcode, jraw = call("GET", f"/actions/runs/{last['id']}/jobs")
+                  jobs = jraw.get("jobs", []) if jcode == 200 else []
+                  ran_on_machine = any(j.get("runner_name") and j.get("steps") for j in jobs)
+                  if ran_on_machine and last.get("conclusion") != "cancelled":
+                      print(f"{k} LAST RUN RAN ON MACHINE AND FAILED ({last['id']}) -> NEEDS_CODE_FIX, stop auto-requeue"); continue
+              body = {"ref": v["branch"], "inputs": {"variant": v["variant"], "release_tag": v["tag"], "app_name": "抖音", "bundle_id": v["bundle_id"]}}
+              code, _ = call("POST", f"{wf}/dispatches", body)
+              print(k, "requeued dispatch http", code)
+PY
