@@ -2,13 +2,15 @@
   "A": {
     "branch": "fix-a",
     "variant": "A",
-    "tag": "v3.3.0-fixA2",
-    "bundle_id": "me.rrmm.douduo.a"
+    "tag": "v3.3.0-fixA3",
+    "bundle_id": "me.rrmm.douduo.a",
+    "done": false
   },
   "B": {
     "branch": "fix-b",
     "variant": "B",
-    "tag": "v3.3.0-fixB2",
-    "bundle_id": "me.rrmm.douduo.b"
+    "tag": "v3.3.0-fixB3",
+    "bundle_id": "me.rrmm.douduo.b",
+    "done": false
   }
 }
